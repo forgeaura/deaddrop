@@ -247,6 +247,26 @@ export async function runHermesCliTests(testDir) {
     assert.equal(res.register_as, "hermes-alpha");
     assert.equal(exitResult, null, "startHermesSession must return before child exits");
 
+    // Reservation must be written immediately at start with session_id: null
+    const reservedCfg = loadConfig(startDir);
+    assert.equal(reservedCfg.agents["hermes-alpha"].wake_on_mail, false);
+    assert.equal(reservedCfg.agents["hermes-alpha"].wake_method, "hermes");
+    assert.equal(reservedCfg.agents["hermes-alpha"].session_id, null);
+    assert.equal(reservedCfg.agents["hermes-alpha"].pending_pid, res.pid);
+
+    // Duplicate start with the same register_as while reserved must be refused
+    assert.throws(
+      () => startHermesSession({
+        folder: startDir,
+        prompt: "Duplicate",
+        register_as: "hermes-alpha",
+        from: "claude",
+        deaddropDir: startDir,
+        config: { agents: { hermes: { cli_path: fakeHermes, blocked_models: ["*sonnet*"] } } }
+      }),
+      /already/
+    );
+
     await waitForCondition(() => exitResult !== null);
     assert.equal(exitResult.sessionId, "hermes_sess_001");
     assert.equal(exitResult.registeredAs, "hermes-alpha");
@@ -269,6 +289,7 @@ export async function runHermesCliTests(testDir) {
     assert.equal(cfg.agents["hermes-alpha"].wake_on_mail, true);
     assert.equal(cfg.agents["hermes-alpha"].wake_method, "hermes");
     assert.equal(cfg.agents["hermes-alpha"].session_id, "hermes_sess_001");
+    assert.equal(cfg.agents["hermes-alpha"].pending_pid, null);
 
     const sessionsLines = fs.readFileSync(path.join(startDir, ".sessions.jsonl"), "utf8").trim().split("\n");
     assert.equal(sessionsLines.length, 2, "pending entry at start + completed entry on exit");
@@ -281,6 +302,57 @@ export async function runHermesCliTests(testDir) {
     assert.equal(logEntry.session_id, "hermes_sess_001");
     assert.equal(logEntry.register_as, "hermes-alpha");
     assert.equal(fs.existsSync(res.usageFile), false, "temp usageFile should be cleaned up");
+  }
+
+  // 4b. Session that sends mail as its register_as name mid-run still finalizes registration at exit
+  console.log("  Testing startHermesSession reservation when child mails as register_as before exiting...");
+  {
+    const selfMailDir = path.join(hermesTestDir, "self-mail");
+    ensureDirectory(selfMailDir);
+    const fakeSelfMailHermes = makeFakeHermesScript(selfMailDir, "hermes", `
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const args = process.argv.slice(2);
+      // Simulate the session sending mail AS its register_as name before exiting
+      fs.writeFileSync(
+        path.join(${JSON.stringify(selfMailDir)}, "2026-12-08_190000_hermes-self_to_claude_hello.md"),
+        "---\\nfrom: hermes-self\\nto: claude\\n---\\nstart ok\\n"
+      );
+      const uIdx = args.indexOf("--usage-file");
+      if (uIdx !== -1 && args[uIdx + 1]) {
+        fs.writeFileSync(args[uIdx + 1], JSON.stringify({ session_id: "hermes_self_002" }));
+      }
+      setTimeout(() => process.exit(0), 120);
+    `);
+
+    let exitResult = null;
+    startHermesSession({
+      folder: selfMailDir,
+      prompt: "Send start ok",
+      register_as: "hermes-self",
+      from: "claude",
+      deaddropDir: selfMailDir,
+      config: { agents: { hermes: { cli_path: fakeSelfMailHermes, blocked_models: ["*sonnet*"] } } },
+      onExit: (info) => { exitResult = info; }
+    });
+
+    // Mailing the reserved recipient while session_id is still null skips wake cleanly
+    const earlyMail = await sendMessage({
+      to: "hermes-self",
+      from: "claude",
+      subject: "Too early",
+      body: "Session still running",
+      deaddropDir: selfMailDir
+    });
+    assert.equal(earlyMail.wakeResult.woke, false);
+
+    await waitForCondition(() => exitResult !== null);
+    assert.equal(exitResult.sessionId, "hermes_self_002");
+    assert.equal(exitResult.registeredAs, "hermes-self");
+    assert.equal(exitResult.registerError, null);
+    const selfCfg = loadConfig(selfMailDir);
+    assert.equal(selfCfg.agents["hermes-self"].wake_on_mail, true);
+    assert.equal(selfCfg.agents["hermes-self"].session_id, "hermes_self_002");
   }
 
   // 5. Failed run (session_id: null) logs plainly and does not register
@@ -313,7 +385,7 @@ export async function runHermesCliTests(testDir) {
     await waitForCondition(() => exitResult !== null);
     assert.equal(exitResult.sessionId, null);
     assert.equal(exitResult.registeredAs, null);
-    assert.equal(fs.existsSync(path.join(failDir, ".config.json")), false, "failed run must not register");
+    assert.equal(loadConfig(failDir).agents?.["hermes-fail"], undefined, "failed run must remove reservation");
 
     const logLines = fs.readFileSync(path.join(failDir, ".sessions.jsonl"), "utf8").trim().split("\n");
     assert.equal(logLines.length, 2);
@@ -391,7 +463,7 @@ export async function runHermesCliTests(testDir) {
     assert.equal(exitResult.sessionId, null);
     assert.equal(exitResult.registeredAs, null);
     assert.match(exitResult.err?.message || "", /Timed out after 80ms/);
-    assert.equal(fs.existsSync(path.join(timeoutDir, ".config.json")), false, "timed-out run must not register");
+    assert.equal(loadConfig(timeoutDir).agents?.["hermes-timeout"], undefined, "timed-out run must remove reservation");
 
     const logLines = fs.readFileSync(path.join(timeoutDir, ".sessions.jsonl"), "utf8").trim().split("\n");
     assert.equal(logLines.length, 2);
