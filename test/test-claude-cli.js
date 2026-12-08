@@ -3,8 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { ensureDirectory } from "../lib/messages.js";
-import { DEFAULT_CONFIG } from "../lib/settings-server.js";
+import { ensureDirectory, sendMessage, wakeAgentIfTargeted } from "../lib/messages.js";
+import { DEFAULT_CONFIG, loadConfig } from "../lib/settings-server.js";
 import { findBlockingPattern } from "../lib/model-policy.js";
 import {
   resolveClaudeExecutable,
@@ -18,6 +18,8 @@ import {
   lookupSessionId,
   logSessionSpawn,
   startClaudeSession,
+  wakeViaClaudeCli,
+  isClaudeWakeActive,
   formatExecError,
   DEFAULT_CLAUDE_ALLOWED_MODES,
   VALID_EFFORT_LEVELS,
@@ -891,6 +893,346 @@ fi
   } finally {
     await mcpClient.close();
   }
+
+  // 10t: wakeViaClaudeCli: idle -> re-check -> stop -> resume with --model haiku
+  console.log("  Testing wakeViaClaudeCli: idle -> stop -> resume with --model haiku...");
+  const wakeIdleDir = path.join(claudeTestDir, "wake-idle");
+  ensureDirectory(wakeIdleDir);
+  const idleCalls = [];
+  const idleExec = (file, args, opts, cb) => {
+    idleCalls.push({ file, args });
+    if (args[0] === "agents") {
+      cb(null, JSON.stringify([
+        { id: "aa11bb22", kind: "background", sessionId: "uuid-idle-1111", status: "idle", pid: 12345 }
+      ]), "");
+    } else if (args[0] === "stop") {
+      assert.equal(args[1], "aa11bb22");
+      cb(null, "stopped aa11bb22", "");
+    } else if (args[0] === "--bg") {
+      cb(null, "backgrounded · cc33dd44 · worker", "");
+    } else {
+      cb(new Error(`Unexpected args: ${args.join(" ")}`), "", "");
+    }
+  };
+  const idleWakeRes = await wakeViaClaudeCli({
+    config: { agents: { claude: {}, "claude-worker": { wake_on_mail: true, wake_method: "cli_resume", session_id: "uuid-idle-1111" } } },
+    agentConfig: { wake_on_mail: true, wake_method: "cli_resume", session_id: "uuid-idle-1111" },
+    to: "claude-worker",
+    from: "builder",
+    filename: "2026-12-08_193000_builder_to_claude-worker_task.md",
+    deaddropDir: wakeIdleDir,
+    execFileFn: idleExec
+  });
+  assert.equal(idleWakeRes.woke, true);
+  assert.equal(idleWakeRes.sessionId, "uuid-idle-1111");
+  assert.equal(idleWakeRes.model, "haiku");
+  // Expect: agents (initial check), agents (pre-stop re-check), stop, --bg --resume
+  assert.equal(idleCalls.length, 4);
+  assert.deepEqual(idleCalls[0].args, ["agents", "--json", "--all"]);
+  assert.deepEqual(idleCalls[1].args, ["agents", "--json", "--all"]);
+  assert.deepEqual(idleCalls[2].args, ["stop", "aa11bb22"]);
+  assert.deepEqual(idleCalls[3].args.slice(0, 5), ["--bg", "--resume", "uuid-idle-1111", "--model", "haiku"]);
+  assert.equal(idleCalls[3].args.length, 6, "Resume argv must not pass extra flags beyond --bg --resume <id> --model <model> <text>");
+  assert.equal(
+    idleCalls[3].args[5],
+    `New Dead Drop mail for 'claude-worker' from builder: 2026-12-08_193000_builder_to_claude-worker_task.md. Read it with read_messages using for: "claude-worker", and reply with send_message using from: "claude-worker".`
+  );
+
+  // 10u: wakeViaClaudeCli: busy -> skip (both initial busy and went-busy right before stop)
+  console.log("  Testing wakeViaClaudeCli: busy -> skip (no stop, no resume)...");
+  const wakeBusyDir = path.join(claudeTestDir, "wake-busy");
+  ensureDirectory(wakeBusyDir);
+  const busyCalls = [];
+  const busyRes = await wakeViaClaudeCli({
+    config: { agents: { claude: {} } },
+    agentConfig: { wake_on_mail: true, wake_method: "cli_resume", session_id: "uuid-busy-2222" },
+    to: "claude-worker",
+    from: "builder",
+    filename: "msg.md",
+    deaddropDir: wakeBusyDir,
+    execFileFn: (file, args, opts, cb) => {
+      busyCalls.push(args);
+      cb(null, JSON.stringify([
+        { id: "bb22cc33", kind: "background", sessionId: "uuid-busy-2222", status: "running", pid: 22222 }
+      ]), "");
+    }
+  });
+  assert.equal(busyRes.woke, false);
+  assert.equal(busyRes.reason, "session busy; mail left unread");
+  assert.equal(busyCalls.length, 1);
+
+  let raceCheckCount = 0;
+  const raceCalls = [];
+  const raceRes = await wakeViaClaudeCli({
+    config: { agents: { claude: {} } },
+    agentConfig: { wake_on_mail: true, wake_method: "cli_resume", session_id: "uuid-race-3333" },
+    to: "claude-worker",
+    from: "builder",
+    filename: "msg.md",
+    deaddropDir: wakeBusyDir,
+    execFileFn: (file, args, opts, cb) => {
+      raceCalls.push(args);
+      raceCheckCount++;
+      const status = raceCheckCount === 1 ? "idle" : "running";
+      cb(null, JSON.stringify([
+        { id: "cc33dd44", kind: "background", sessionId: "uuid-race-3333", status, pid: 33333 }
+      ]), "");
+    }
+  });
+  assert.equal(raceRes.woke, false);
+  assert.equal(raceRes.reason, "session busy; mail left unread");
+  assert.equal(raceCalls.length, 2, "Must re-check agents --json --all and abort before stop");
+
+  // 10v: wakeViaClaudeCli: not-listed or stopped -> resume without stop
+  console.log("  Testing wakeViaClaudeCli: not-listed or stopped -> resume without stop...");
+  const wakeStoppedDir = path.join(claudeTestDir, "wake-stopped");
+  ensureDirectory(wakeStoppedDir);
+  const stoppedCalls = [];
+  const stoppedRes = await wakeViaClaudeCli({
+    config: { agents: { claude: {} } },
+    agentConfig: { wake_on_mail: true, wake_method: "cli_resume", session_id: "uuid-stopped-4444" },
+    to: "claude-worker",
+    from: "builder",
+    filename: "msg.md",
+    deaddropDir: wakeStoppedDir,
+    execFileFn: (file, args, opts, cb) => {
+      stoppedCalls.push(args);
+      if (args[0] === "agents") {
+        cb(null, JSON.stringify([
+          { id: "dd44ee55", kind: "background", sessionId: "uuid-stopped-4444", state: "stopped" }
+        ]), "");
+      } else {
+        cb(null, "backgrounded · ee55ff66 · worker", "");
+      }
+    }
+  });
+  assert.equal(stoppedRes.woke, true);
+  assert.equal(stoppedCalls.length, 2);
+  assert.equal(stoppedCalls[0][0], "agents");
+  assert.equal(stoppedCalls[1][0], "--bg");
+  assert.ok(stoppedCalls[1].includes("--model"));
+  assert.equal(stoppedCalls[1][stoppedCalls[1].indexOf("--model") + 1], "haiku");
+
+  // 10w: wakeViaClaudeCli: desktop/interactive session -> refuse without copy
+  console.log("  Testing wakeViaClaudeCli: desktop/interactive session -> refuse without copy...");
+  const wakeDesktopDir = path.join(claudeTestDir, "wake-desktop");
+  ensureDirectory(wakeDesktopDir);
+  const desktopCalls = [];
+  const desktopTwinRes = await wakeViaClaudeCli({
+    config: { agents: { claude: {} } },
+    agentConfig: { wake_on_mail: true, wake_method: "cli_resume", session_id: "uuid-desktop-5555" },
+    to: "claude-desktop",
+    from: "builder",
+    filename: "msg.md",
+    deaddropDir: wakeDesktopDir,
+    execFileFn: (file, args, opts, cb) => {
+      desktopCalls.push(args);
+      // Mirrors PR #23 handoff: stopped background entry + live interactive entry share sessionId
+      cb(null, JSON.stringify([
+        { id: "ff66aa77", kind: "background", sessionId: "uuid-desktop-5555", state: "stopped" },
+        { pid: 55555, kind: "interactive", sessionId: "uuid-desktop-5555", status: "idle" }
+      ]), "");
+    }
+  });
+  assert.equal(desktopTwinRes.woke, false);
+  assert.ok(desktopTwinRes.reason.includes("interactive"));
+  assert.equal(desktopCalls.length, 1, "Must never stop or resume an interactive/desktop session");
+
+  // 10x: wakeViaClaudeCli: missing/invalid session_id and blocked_models (*sonnet*)
+  console.log("  Testing wakeViaClaudeCli: missing/invalid session_id and blocked_models...");
+  const missingIdRes = await wakeViaClaudeCli({
+    config: { agents: { claude: {} } },
+    agentConfig: { wake_on_mail: true, wake_method: "cli_resume", session_id: "" },
+    to: "claude-empty",
+    from: "builder",
+    filename: "msg.md",
+    deaddropDir: wakeDesktopDir
+  });
+  assert.equal(missingIdRes.woke, false);
+  assert.ok(missingIdRes.reason.includes("session_id missing or invalid"));
+
+  const dashIdRes = await wakeViaClaudeCli({
+    config: { agents: { claude: {} } },
+    agentConfig: { wake_on_mail: true, wake_method: "cli_resume", session_id: "--evil" },
+    to: "claude-dash",
+    from: "builder",
+    filename: "msg.md",
+    deaddropDir: wakeDesktopDir
+  });
+  assert.equal(dashIdRes.woke, false);
+
+  const blockedSonnetRes = await wakeViaClaudeCli({
+    config: { agents: { claude: {} } },
+    agentConfig: { wake_on_mail: true, wake_method: "cli_resume", session_id: "uuid-sonnet-6666", model: "claude-sonnet-4-5" },
+    to: "claude-sonnet",
+    from: "builder",
+    filename: "msg.md",
+    deaddropDir: wakeDesktopDir,
+    execFileFn: () => { throw new Error("Should not execute claude when model is blocked"); }
+  });
+  assert.equal(blockedSonnetRes.woke, false);
+  assert.ok(blockedSonnetRes.reason.includes("blocked"));
+
+  const malformedBlockRes = await wakeViaClaudeCli({
+    config: { agents: { claude: { blocked_models: "sonnet" } } },
+    agentConfig: { wake_on_mail: true, wake_method: "cli_resume", session_id: "uuid-malformed-7777" },
+    to: "claude-malformed",
+    from: "builder",
+    filename: "msg.md",
+    deaddropDir: wakeDesktopDir,
+    execFileFn: () => { throw new Error("Should fail closed on malformed blocked_models"); }
+  });
+  assert.equal(malformedBlockRes.woke, false);
+  assert.ok(malformedBlockRes.reason.includes("blocked_models must be an array"));
+
+  // 10y: wakeViaClaudeCli: cross-process lock contention & stale lock cleanup
+  console.log("  Testing wakeViaClaudeCli: cross-process lock contention and stale lock cleanup...");
+  const wakeLockDir = path.join(claudeTestDir, "wake-lock");
+  ensureDirectory(wakeLockDir);
+  const activeLockPath = path.join(wakeLockDir, ".claude-wake-uuid-locked-8888.lock");
+  fs.writeFileSync(activeLockPath, JSON.stringify({ pid: process.pid, sessionId: "uuid-locked-8888" }));
+  assert.equal(isClaudeWakeActive("uuid-locked-8888", { deaddropDir: wakeLockDir }), true);
+  const contendedRes = await wakeViaClaudeCli({
+    config: { agents: { claude: {} } },
+    agentConfig: { wake_on_mail: true, wake_method: "cli_resume", session_id: "uuid-locked-8888" },
+    to: "claude-locked",
+    from: "builder",
+    filename: "msg.md",
+    deaddropDir: wakeLockDir,
+    execFileFn: () => { throw new Error("Should not execute claude while lock is held"); }
+  });
+  assert.equal(contendedRes.woke, false);
+  assert.ok(contendedRes.reason.includes("Wake already in progress"));
+  fs.unlinkSync(activeLockPath);
+
+  // Stale lock with dead PID should be cleaned up and wake should proceed
+  const staleLockPath = path.join(wakeLockDir, ".claude-wake-uuid-stale-9999.lock");
+  fs.writeFileSync(staleLockPath, JSON.stringify({ pid: 99999999, sessionId: "uuid-stale-9999" }));
+  const staleRes = await wakeViaClaudeCli({
+    config: { agents: { claude: {} } },
+    agentConfig: { wake_on_mail: true, wake_method: "cli_resume", session_id: "uuid-stale-9999" },
+    to: "claude-stale",
+    from: "builder",
+    filename: "msg.md",
+    deaddropDir: wakeLockDir,
+    execFileFn: (file, args, opts, cb) => {
+      if (args[0] === "agents") cb(null, "[]", "");
+      else cb(null, "backgrounded · 11223344 · worker", "");
+    }
+  });
+  assert.equal(staleRes.woke, true);
+  assert.equal(fs.existsSync(staleLockPath), false, "Lock file must be released after wake completes");
+
+  // 10z: startClaudeSession with register_as (background) & desktop rejection
+  console.log("  Testing startClaudeSession with register_as (background) and desktop rejection...");
+  const regDir = path.join(claudeTestDir, "register-as");
+  ensureDirectory(regDir);
+  await assert.rejects(
+    () => startClaudeSession({
+      folder: claudeTestDir,
+      prompt: "Desktop task",
+      handoff: "desktop",
+      register_as: "desktop-reg",
+      deaddropDir: regDir,
+      claudeExec: "/fake/claude",
+      execFileFn: () => { throw new Error("Should not launch when register_as is used with desktop"); }
+    }),
+    /register_as requires handoff: 'background'/
+  );
+
+  let observedPromptArg = "";
+  let sawReservationDuringSpawn = false;
+  const regRes = await startClaudeSession({
+    folder: claudeTestDir,
+    prompt: "Check Dead Drop mail",
+    name: "bg-reg-session",
+    handoff: "background",
+    register_as: "bg-claude",
+    from: "orchestrator",
+    deaddropDir: regDir,
+    claudeExec: "/fake/claude",
+    sleepFn: async () => {},
+    execFileFn: (file, args, opts, cb) => {
+      if (args[0] === "--bg") {
+        observedPromptArg = args[args.length - 1];
+        const onDisk = loadConfig(regDir);
+        sawReservationDuringSpawn = Boolean(onDisk.agents["bg-claude"] && onDisk.agents["bg-claude"].pending_pid);
+        cb(null, "backgrounded · 99aabbcc · bg-reg-session", "");
+      } else if (args[0] === "agents") {
+        cb(null, JSON.stringify([
+          { id: "99aabbcc", kind: "background", sessionId: "uuid-bg-reg-0001", status: "idle" }
+        ]), "");
+      }
+    }
+  });
+  assert.equal(sawReservationDuringSpawn, true, "register_as must reserve name in .config.json before spawn");
+  assert.equal(regRes.register_as, "bg-claude");
+  assert.equal(regRes.sessionId, "uuid-bg-reg-0001");
+  assert.ok(observedPromptArg.includes('Your Dead Drop recipient name is "bg-claude"'));
+  const regConfig = loadConfig(regDir);
+  assert.equal(regConfig.agents["bg-claude"].wake_on_mail, true);
+  assert.equal(regConfig.agents["bg-claude"].wake_method, "cli_resume");
+  assert.equal(regConfig.agents["bg-claude"].session_id, "uuid-bg-reg-0001");
+  assert.equal(regConfig.agents["bg-claude"].pending_pid, null);
+
+  // Refuses already-registered name
+  await assert.rejects(
+    () => startClaudeSession({
+      folder: claudeTestDir,
+      prompt: "Duplicate",
+      handoff: "background",
+      register_as: "bg-claude",
+      deaddropDir: regDir,
+      claudeExec: "/fake/claude"
+    }),
+    /already an agent in \.config\.json/
+  );
+
+  // 10aa: End-to-end sendMessage wake via cli_resume with fake claude binary
+  console.log("  Testing end-to-end sendMessage wake via cli_resume with fake claude binary...");
+  const e2eWakeDir = path.join(claudeTestDir, "e2e-cli-resume-wake");
+  ensureDirectory(e2eWakeDir);
+  const wakeLogFile = path.join(e2eWakeDir, "fake-claude-calls.log");
+  const fakeWakeClaude = path.join(e2eWakeDir, "fake_claude.sh");
+  fs.writeFileSync(fakeWakeClaude, `#!/bin/sh
+echo "$@" >> "${wakeLogFile}"
+if [ "$1" = "agents" ] && [ "$2" = "--json" ] && [ "$3" = "--all" ]; then
+  echo '[{"id":"a1b2c3d4","kind":"background","sessionId":"uuid-e2e-wake-1234","status":"idle","pid":44444}]'
+  exit 0
+elif [ "$1" = "stop" ]; then
+  echo "stopped $2"
+  exit 0
+elif [ "$1" = "--bg" ]; then
+  echo "backgrounded · e5f6a7b8 · worker"
+  exit 0
+fi
+exit 1
+`, { mode: 0o755 });
+
+  fs.writeFileSync(path.join(e2eWakeDir, ".config.json"), JSON.stringify({
+    agents: {
+      claude: { cli_path: fakeWakeClaude },
+      "worker-1": {
+        wake_on_mail: true,
+        wake_method: "cli_resume",
+        session_id: "uuid-e2e-wake-1234"
+      }
+    }
+  }, null, 2));
+
+  const mailRes = await sendMessage({
+    to: "worker-1",
+    from: "claude",
+    subject: "Secret Subject Should Not Appear",
+    body: "Secret body should not appear",
+    deaddropDir: e2eWakeDir
+  });
+  assert.equal(mailRes.wakeResult.woke, true);
+  const loggedCalls = fs.readFileSync(wakeLogFile, "utf8");
+  assert.ok(loggedCalls.includes("--bg --resume uuid-e2e-wake-1234 --model haiku"));
+  assert.ok(loggedCalls.includes(`New Dead Drop mail for 'worker-1' from claude: ${mailRes.filename}.`));
+  assert.equal(loggedCalls.includes("Secret Subject"), false);
+  assert.equal(loggedCalls.includes("Secret body"), false);
 
   console.log("✓ All Claude CLI & start_session MCP Tool tests passed");
 }
