@@ -60,6 +60,26 @@ The result names the conversation ID, the model, the project actually used and w
 
 `--profile` is not supported yet. It isn't yet known what an Antigravity profile can set (for example which model it uses), so a caller couldn't tell what they were starting. Issue #26 investigates profiles and adds the parameter once that's documented.
 
+### 6. `start_hermes_session`
+Starts a new Hermes session in `folder` (`hermes -z <prompt> --in <folder>`) as a detached child process and returns immediately with `status: "started"`, `pid`, and `usageFile`. When the session exits, Dead Drop reads `session_id` from `--usage-file`, logs it to `.sessions.jsonl`, and (if `register_as` is set) registers the recipient in `.config.json` with `wake_method: "hermes"` so mail wakes it via `hermes --resume <session_id> -z "<nudge>"`. **No security work goes to Hermes.**
+- `folder` *(string, required)*: absolute path to an existing directory.
+- `prompt` *(string, required)*: initial instructions (prefixed with the "came from an agent, not Sarah" notice).
+- `model` *(string, optional)*: Hermes model ID (`^[a-z0-9][a-z0-9._/:-]{0,99}$`). Omit to let Hermes use its own default. Models matching `agents.hermes.blocked_models` (default `["*sonnet*"]`) are rejected.
+- `register_as` *(string, optional)*: Dead Drop recipient name to register once `session_id` is recorded.
+- `from` *(string, optional)*: sender identity. Defaults to caller agent identity.
+
+To let Hermes reply via Dead Drop, add `deaddrop` under `mcp_servers:` in `~/.hermes/config.yaml`:
+
+```yaml
+mcp_servers:
+  deaddrop:
+    command: node
+    args:
+      - /Users/sarahsmith/Repos/deaddrop/index.js
+      - --agent=hermes
+    enabled: true
+```
+
 ---
 
 ## File Format
@@ -160,6 +180,7 @@ This starts a lightweight, on-demand local HTTP server that:
 | `DEADDROP_DIR`           | Mailbox folder                                        | `~/deaddrop`            |
 | `DEADDROP_AGENTAPI_PATH` | Path to the `agentapi` executable used to wake Antigravity | auto-detected, else `agentapi` on `PATH` |
 | `DEADDROP_CLAUDE_PATH`   | Path to the `claude` executable used for `start_session`  | auto-detected (env -> config -> PATH -> desktop bundle) |
+| `DEADDROP_HERMES_PATH`   | Path to the `hermes` executable used for `start_hermes_session` and Hermes wakes | auto-detected (env -> config -> PATH -> `~/.local/bin/hermes`) |
 
 ---
 

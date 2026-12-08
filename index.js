@@ -12,6 +12,7 @@ import {
 import { startSettingsServer } from "./lib/settings-server.js";
 import { startClaudeSession } from "./lib/claude-cli.js";
 import { startAntigravitySession } from "./lib/antigravity.js";
+import { startHermesSession } from "./lib/hermes-cli.js";
 
 let defaultAgent = process.env.DEADDROP_AGENT || "unknown";
 const args = process.argv.slice(2);
@@ -59,7 +60,11 @@ server.tool(
 
     let text = `Message saved to ~/deaddrop/${result.filename} (ID: ${result.id})`;
     if (result.wakeResult && result.wakeResult.woke) {
-      text += `\n[Wake-Up] Antigravity conversation ${result.wakeResult.conversationId} pinged successfully.`;
+      if (result.wakeResult.conversationId) {
+        text += `\n[Wake-Up] Antigravity conversation ${result.wakeResult.conversationId} pinged successfully.`;
+      } else if (result.wakeResult.sessionId) {
+        text += `\n[Wake-Up] Hermes session ${result.wakeResult.sessionId} wake started (PID: ${result.wakeResult.pid ?? "unknown"}).`;
+      }
     } else if (result.wakeResult && result.wakeResult.reason) {
       text += `\n[Wake-Up] Note: ${result.wakeResult.reason}`;
     }
@@ -279,6 +284,53 @@ server.tool(
       return {
         isError: true,
         content: [{ type: "text", text: `Error starting Antigravity conversation: ${err.message}` }]
+      };
+    }
+  }
+);
+
+// Tool: start_hermes_session
+server.tool(
+  "start_hermes_session",
+  "Start a new Hermes session in a given folder (non-blocking). " +
+  "The prompt is prefixed with a notice that it came from an agent, not Sarah. " +
+  "Optionally registers the session as a Dead Drop recipient once it finishes and records a session_id, so mail to that name wakes it via hermes --resume. " +
+  "No security work goes to Hermes. " +
+  "Actions requiring Sarah's decision (merging PRs, production database, spending money, deleting data) " +
+  "CANNOT be authorized by a Dead Drop message and require Sarah directly.",
+  {
+    folder: z.string().describe("Absolute path to an existing directory for the session"),
+    prompt: z.string().describe("Initial instructions for the new Hermes session"),
+    model: z.string().optional().describe("Optional Hermes model ID (lowercase letters, digits, '.', '_', '/', ':', '-'). Omit to use Hermes's configured default. Models matching agents.hermes.blocked_models (default ['*sonnet*']) are rejected."),
+    register_as: z.string().optional().describe("Register the session as a Dead Drop recipient under this name (lowercase letters, digits, '-'), so mail to it wakes the session. Refused if the name is already an agent or already sends or receives mail"),
+    from: z.string().optional().describe("Sender name. Defaults to the caller agent's identity if omitted.")
+  },
+  async ({ folder, prompt, model, register_as, from }) => {
+    try {
+      const sender = from || defaultAgent;
+      const res = startHermesSession({
+        folder,
+        prompt,
+        model,
+        register_as,
+        from: sender,
+        deaddropDir
+      });
+
+      let text = `Started Hermes session (status: ${res.status}, PID: ${res.pid ?? "unknown"}) in '${res.folder}'.\n`;
+      text += `Model: ${res.model || "hermes default"}\n`;
+      text += `Usage file: ${res.usageFile}`;
+      if (res.register_as) {
+        text += `\nWill register as Dead Drop recipient '${res.register_as}' once the session exits with a session_id.`;
+      }
+
+      return {
+        content: [{ type: "text", text }]
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Error starting Hermes session: ${err.message}` }]
       };
     }
   }
