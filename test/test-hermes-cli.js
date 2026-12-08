@@ -223,7 +223,7 @@ export async function runHermesCliTests(testDir) {
     const fakeHermes = makeFakeHermesScript(startDir, "hermes", `
       const fs = require("node:fs");
       const args = process.argv.slice(2);
-      fs.writeFileSync(${JSON.stringify(argvCapture)}, JSON.stringify(args));
+      fs.writeFileSync(${JSON.stringify(argvCapture)}, JSON.stringify({ args, sessionSource: process.env.HERMES_SESSION_SOURCE || null }));
       const uIdx = args.indexOf("--usage-file");
       if (uIdx !== -1 && args[uIdx + 1]) {
         fs.writeFileSync(args[uIdx + 1], JSON.stringify({ session_id: "hermes_sess_001", failed: false }));
@@ -251,9 +251,12 @@ export async function runHermesCliTests(testDir) {
     assert.equal(exitResult.sessionId, "hermes_sess_001");
     assert.equal(exitResult.registeredAs, "hermes-alpha");
 
-    const captured = JSON.parse(fs.readFileSync(argvCapture, "utf8"));
+    const capturedObj = JSON.parse(fs.readFileSync(argvCapture, "utf8"));
+    assert.equal(capturedObj.sessionSource, "cli", "start must set HERMES_SESSION_SOURCE=cli");
+    const captured = capturedObj.args;
     assert.equal(captured[0], "-z");
     assert.ok(captured[1].includes("came from another agent, not directly from Sarah"), "prompt must include preamble");
+    assert.ok(captured[1].includes('for: "hermes-alpha"') && captured[1].includes('from: "hermes-alpha"'), "start prompt must tell session its register_as name");
     assert.ok(captured.includes("-m") && captured[captured.indexOf("-m") + 1] === "anthropic/claude-haiku-5.5");
     assert.ok(captured.includes("--provider") && captured[captured.indexOf("--provider") + 1] === "nous");
     assert.ok(captured.includes("--reasoning") && captured[captured.indexOf("--reasoning") + 1] === "medium");
@@ -362,6 +365,53 @@ export async function runHermesCliTests(testDir) {
     assert.equal(recCfg.agents["hermes-still-live"], undefined);
   }
 
+  // 5c. Start timeout watchdog kills child PID and logs timed_out
+  console.log("  Testing startHermesSession timeout watchdog...");
+  {
+    const timeoutDir = path.join(hermesTestDir, "start-timeout");
+    ensureDirectory(timeoutDir);
+    const fakeHungHermes = makeFakeHermesScript(timeoutDir, "hermes", `
+      setTimeout(() => process.exit(0), 5000);
+    `);
+
+    let exitResult = null;
+    const res = startHermesSession({
+      folder: timeoutDir,
+      prompt: "Hang until timeout",
+      register_as: "hermes-timeout",
+      from: "claude",
+      deaddropDir: timeoutDir,
+      config: { agents: { hermes: { cli_path: fakeHungHermes, blocked_models: ["*sonnet*"] } } },
+      timeoutMs: 80,
+      onExit: (info) => { exitResult = info; }
+    });
+
+    await waitForCondition(() => exitResult !== null);
+    assert.equal(exitResult.timedOut, true);
+    assert.equal(exitResult.sessionId, null);
+    assert.equal(exitResult.registeredAs, null);
+    assert.match(exitResult.err?.message || "", /Timed out after 80ms/);
+    assert.equal(fs.existsSync(path.join(timeoutDir, ".config.json")), false, "timed-out run must not register");
+
+    const logLines = fs.readFileSync(path.join(timeoutDir, ".sessions.jsonl"), "utf8").trim().split("\n");
+    assert.equal(logLines.length, 2);
+    const finalEntry = JSON.parse(logLines[1]);
+    assert.equal(finalEntry.status, "failed");
+    assert.equal(finalEntry.failed, true);
+    assert.equal(finalEntry.timed_out, true);
+    assert.match(finalEntry.error, /Timed out after 80ms/);
+
+    // Ensure the child PID was actually terminated
+    await waitForCondition(() => {
+      try {
+        process.kill(res.pid, 0);
+        return false;
+      } catch (err) {
+        return err?.code === "ESRCH";
+      }
+    });
+  }
+
   // 6. wakeViaHermes & concurrent wake guard via sendMessage
   console.log("  Testing wakeViaHermes and concurrent --resume guard...");
   {
@@ -370,7 +420,7 @@ export async function runHermesCliTests(testDir) {
     const wakeLog = path.join(wakeDir, "wakes.jsonl");
     const fakeWakeHermes = makeFakeHermesScript(wakeDir, "hermes", `
       const fs = require("node:fs");
-      fs.appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+      fs.appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({ args: process.argv.slice(2), sessionSource: process.env.HERMES_SESSION_SOURCE || null }) + "\\n");
       setTimeout(() => process.exit(0), 250);
     `);
 
@@ -417,12 +467,17 @@ export async function runHermesCliTests(testDir) {
     assert.equal(r3.wakeResult.woke, true);
     await waitForCondition(() => !isHermesWakeActive("hermes_bob_123", { deaddropDir: wakeDir }));
 
-    const wakeCalls = fs.readFileSync(wakeLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    assert.equal(wakeCalls.length, 2, "concurrent wake was skipped, 1st and 3rd ran");
+    const wakeEntries = fs.readFileSync(wakeLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(wakeEntries.length, 2, "concurrent wake was skipped, 1st and 3rd ran");
+    assert.equal(wakeEntries[0].sessionSource, "cli", "wake must set HERMES_SESSION_SOURCE=cli");
+    const wakeCalls = wakeEntries.map((e) => e.args);
     assert.equal(wakeCalls[0][0], "--resume");
     assert.equal(wakeCalls[0][1], "hermes_bob_123");
     assert.equal(wakeCalls[0][2], "-z");
-    assert.match(wakeCalls[0][3], /New Dead Drop mail from claude: .*\. Read it with read_messages\./);
+    assert.match(
+      wakeCalls[0][3],
+      /New Dead Drop mail for 'hermes-bob' from claude: .*\. Read it with read_messages using for: "hermes-bob", and reply with send_message using from: "hermes-bob"\./
+    );
     assert.ok(!wakeCalls[0][3].includes("Secret subject"), "nudge must not leak subject");
     assert.ok(wakeCalls[0].includes("-m") && wakeCalls[0][wakeCalls[0].indexOf("-m") + 1] === "anthropic/claude-haiku-5.5");
     assert.ok(wakeCalls[0].includes("--provider") && wakeCalls[0][wakeCalls[0].indexOf("--provider") + 1] === "nous");
