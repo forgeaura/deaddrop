@@ -24,8 +24,15 @@ import { setupSidecar } from "../scripts/setup-sidecar.js";
 import { startSettingsServer, loadConfig, saveConfig, DEFAULT_CONFIG } from "../lib/settings-server.js";
 import { runClaudeCliTests } from "./test-claude-cli.js";
 import { runAntigravityTests } from "./test-antigravity.js";
+import { runHermesCliTests } from "./test-hermes-cli.js";
 
 async function runTests() {
+  // Isolate the test process from any ambient Antigravity session env vars so
+  // sidecar/session tests don't pick up the caller's live session.
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+  delete process.env.ANTIGRAVITY_PROJECT_ID;
+
   console.log("=== Starting Dead Drop Test Suite ===");
 
   const testDir = path.join(os.tmpdir(), `deaddrop-test-${Date.now()}`);
@@ -1070,6 +1077,9 @@ exit 0
 
     // Test 11: start_antigravity_session
     await runAntigravityTests(testDir);
+
+    // Test 12: Hermes CLI, wake path & start_hermes_session
+    await runHermesCliTests(testDir);
 
     console.log("\n=== ALL TESTS PASSED SUCCESSFULLY ===");
   } finally {
