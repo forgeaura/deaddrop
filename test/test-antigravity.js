@@ -9,10 +9,14 @@ import {
   startAntigravitySession,
   buildNewConversationArgs,
   parseNewConversationOutput,
+  parseConversationMetadataOutput,
+  isValidAntigravityModel,
   resolveProjectParam,
   assertRecipientNameAvailable,
-  VALID_ANTIGRAVITY_MODELS
+  VALID_ANTIGRAVITY_MODELS,
+  ANTIGRAVITY_MODEL_ID_PATTERN
 } from "../lib/antigravity.js";
+import { DEFAULT_CONFIG } from "../lib/settings-server.js";
 
 const SENTINEL_TOKEN = "SENTINEL-antigravity-token-25";
 const CONVERSATION_ID = "11111111-2222-3333-4444-555555555555";
@@ -22,11 +26,36 @@ function successStdout(prompt = "p") {
   return `{\r\n  "response": {\r\n    "newConversation": {\r\n      "prompt": ${JSON.stringify(prompt)},\r\n      "conversationId": "${CONVERSATION_ID}"\r\n    }\r\n  }\r\n}\r\n`;
 }
 
+// What the real agentapi prints for get-conversation-metadata
+function metadataStdout({ modelName = "", requestedModel = null, planModel = "MODEL_PLACEHOLDER_M526" } = {}) {
+  return JSON.stringify({
+    response: {
+      conversationMetadata: {
+        metadata: {
+          staticConfig: {
+            cascadeConfig: {
+              plannerConfig: {
+                planModel,
+                requestedModel,
+                modelName
+              }
+            }
+          }
+        }
+      }
+    }
+  });
+}
+
 // A mock execFile that records calls and answers with the given result
-function makeExec({ stdout, stderr = "", err = null } = {}) {
+function makeExec({ stdout, stderr = "", err = null, metaStdout, metaErr = null } = {}) {
   const calls = [];
   const fn = (file, args, opts, cb) => {
     calls.push({ file, args, opts });
+    if (args[0] === "get-conversation-metadata") {
+      setImmediate(() => cb(metaErr, metaStdout ?? metadataStdout(), stderr));
+      return;
+    }
     setImmediate(() => cb(err, stdout ?? successStdout(args[args.length - 1]), stderr));
   };
   fn.calls = calls;
@@ -129,9 +158,13 @@ export async function runAntigravityTests(testDir) {
     assert.equal(okRes.projectName, "intervent");
     assert.equal(okRes.projectSource, "param");
     assert.equal(okRes.model, "pro");
+    assert.equal(okRes.actualModel, null);
+    assert.equal(okRes.internalPlanModel, "MODEL_PLACEHOLDER_M526");
+    assert.equal(okRes.metadataError, null);
     assert.equal(okRes.title, "Second opinion");
-    assert.equal(okExec.calls.length, 1);
+    assert.equal(okExec.calls.length, 2);
     const okCall = okExec.calls[0];
+    assert.deepEqual(okExec.calls[1].args, ["get-conversation-metadata", CONVERSATION_ID]);
     assert.equal(okCall.file, "/stub/agentapi");
     const expectedPrompt = buildPromptWithPreamble({ prompt: "Review PR 12", from: "wren" });
     assert.deepEqual(okCall.args, ["new-conversation", "--model=pro", "--title=Second opinion", "--", expectedPrompt]);
@@ -203,8 +236,11 @@ export async function runAntigravityTests(testDir) {
       [{ prompt: "p", title: "-x" }, /Invalid title/],
       [{ prompt: "p", title: "  " }, /Invalid title/],
       [{ prompt: "p", project: "--project=evil" }, /Invalid project/],
-      [{ prompt: "p", model: "claude-sonnet-5-5" }, /Invalid model/],
+      [{ prompt: "p", model: "-x" }, /Invalid model/],
       [{ prompt: "p", model: "--model=pro" }, /Invalid model/],
+      [{ prompt: "p", model: "Gemini-4" }, /Invalid model/],
+      [{ prompt: "p", model: "gemini 4" }, /Invalid model/],
+      [{ prompt: "p", model: "" }, /Invalid model/],
       [{ prompt: "p", register_as: "-evil" }, /Invalid register_as/],
       [{ prompt: "p", register_as: "Bad_Name" }, /Invalid register_as/],
       [{ prompt: "p", register_as: "" }, /Invalid register_as/]
@@ -215,6 +251,76 @@ export async function runAntigravityTests(testDir) {
         ...params, deaddropDir: okDir, config: agentapiConfig, projectsDir, execFileFn: exec
       }), pattern);
     }
+
+    // Exact model IDs (including future IDs) are accepted and passed to agentapi
+    console.log("  Testing exact model IDs, blocked_models denylist, and metadata reporting...");
+    assert.equal(isValidAntigravityModel("gemini-4-hydrogen-medium"), true);
+    assert.equal(isValidAntigravityModel("gemini-9-xenon-high"), true);
+    assert.equal(isValidAntigravityModel("-leading-dash"), false);
+    assert.match("gemini-9-xenon-high", ANTIGRAVITY_MODEL_ID_PATTERN);
+
+    const futureExec = makeExec({
+      metaStdout: metadataStdout({ modelName: "gemini-9-xenon-high", planModel: "MODEL_PLACEHOLDER_M999" })
+    });
+    const futureRes = await startAntigravitySession({
+      prompt: "p",
+      model: "gemini-9-xenon-high",
+      deaddropDir: okDir,
+      config: agentapiConfig,
+      projectsDir,
+      execFileFn: futureExec
+    });
+    assert.equal(futureRes.model, "gemini-9-xenon-high");
+    assert.equal(futureRes.actualModel, "gemini-9-xenon-high");
+    assert.equal(futureRes.internalPlanModel, "MODEL_PLACEHOLDER_M999");
+    assert.ok(futureExec.calls[0].args.includes("--model=gemini-9-xenon-high"));
+
+    // Default denylist blocks *sonnet* and claude-* even when config has no blocked_models key
+    assert.deepEqual(DEFAULT_CONFIG.agents.antigravity.blocked_models, ["*sonnet*", "claude-*"]);
+    const noBlockedKeyConfig = { agents: { antigravity: { agentapi_path: "/stub/agentapi" } } };
+    for (const blockedModel of ["claude-sonnet-5-5", "claude-haiku-5-5", "gemini-4-sonnet-high", "sonnet"]) {
+      exec = makeExec();
+      await assertRejectsBeforeExec(exec, startAntigravitySession({
+        prompt: "p", model: blockedModel, deaddropDir: okDir, config: noBlockedKeyConfig, projectsDir, execFileFn: exec
+      }), /blocked by agents\.antigravity\.blocked_models/);
+    }
+
+    // Custom blocked_models pattern blocks matching Gemini model IDs
+    const customBlockedConfig = { agents: { antigravity: { agentapi_path: "/stub/agentapi", blocked_models: ["gemini-4-argon-*"] } } };
+    exec = makeExec();
+    await assertRejectsBeforeExec(exec, startAntigravitySession({
+      prompt: "p", model: "gemini-4-argon-high", deaddropDir: okDir, config: customBlockedConfig, projectsDir, execFileFn: exec
+    }), /Model 'gemini-4-argon-high' is blocked by agents\.antigravity\.blocked_models \(pattern 'gemini-4-argon-\*'\)/);
+
+    // Malformed blocked_models fails closed even when model is omitted
+    for (const malformed of ["sonnet", ["  "]]) {
+      exec = makeExec();
+      await assertRejectsBeforeExec(exec, startAntigravitySession({
+        prompt: "p", deaddropDir: okDir, config: { agents: { antigravity: { blocked_models: malformed } } }, projectsDir, execFileFn: exec
+      }), /agents\.antigravity\.blocked_models must be an array of non-empty strings/);
+    }
+
+    // parseConversationMetadataOutput never treats planModel placeholder as actualModel
+    assert.deepEqual(
+      parseConversationMetadataOutput(metadataStdout({ modelName: "", requestedModel: null, planModel: "MODEL_PLACEHOLDER_M526" })),
+      { actualModel: null, internalPlanModel: "MODEL_PLACEHOLDER_M526" }
+    );
+    assert.deepEqual(
+      parseConversationMetadataOutput(metadataStdout({ modelName: "", requestedModel: "flash", planModel: "MODEL_PLACEHOLDER_M1" })),
+      { actualModel: "flash", internalPlanModel: "MODEL_PLACEHOLDER_M1" }
+    );
+
+    // Metadata failure does not fail the already-started conversation, and redacts secrets
+    const metaFailExec = makeExec({
+      metaErr: Object.assign(new Error(`meta failed ${SENTINEL_TOKEN}`), { code: 1 })
+    });
+    const metaFailRes = await startAntigravitySession({
+      prompt: "p", model: "gemini-4-hydrogen-medium", deaddropDir: okDir, config: agentapiConfig, projectsDir, execFileFn: metaFailExec
+    });
+    assert.equal(metaFailRes.conversationId, CONVERSATION_ID);
+    assert.equal(metaFailRes.actualModel, null);
+    assert.match(metaFailRes.metadataError, /meta failed <redacted>/);
+    assert.ok(!metaFailRes.metadataError.includes(SENTINEL_TOKEN));
 
     // 11f: invalid session
     console.log("  Testing missing and stale sessions...");
@@ -322,7 +428,7 @@ export async function runAntigravityTests(testDir) {
     assert.equal(regLog.length, 1, "only launched conversations are logged");
     const entry = JSON.parse(regLog[0]);
     assert.deepEqual(Object.keys(entry).sort(), [
-      "conversation_id", "from", "launcher", "model", "project_id", "project_source", "prompt", "register_as", "time", "title"
+      "actual_model", "conversation_id", "from", "internal_plan_model", "launcher", "model", "project_id", "project_source", "prompt", "register_as", "time", "title"
     ]);
     assert.equal(entry.launcher, "antigravity");
     assert.equal(entry.from, "wren");
@@ -360,7 +466,13 @@ export async function runAntigravityTests(testDir) {
   const argsFile = path.join(e2eDir, "agentapi-args.bin");
   const envFile = path.join(e2eDir, "agentapi-env.txt");
   const stubAgentapi = path.join(e2eDir, "stub_agentapi.sh");
+  const metaFixtureFile = path.join(e2eDir, "meta-fixture.json");
+  fs.writeFileSync(metaFixtureFile, metadataStdout({ modelName: "", requestedModel: null, planModel: "MODEL_PLACEHOLDER_M526" }));
   fs.writeFileSync(stubAgentapi, `#!/bin/sh
+if [ "$1" = "get-conversation-metadata" ]; then
+  cat "${metaFixtureFile}"
+  exit 0
+fi
 printf '%s\\0' "$@" > "${argsFile}"
 printf '%s' "$ANTIGRAVITY_PROJECT_ID" > "${envFile}"
 printf '{\\n  "response": {\\n    "newConversation": {\\n      "prompt": "x",\\n      "conversationId": "${CONVERSATION_ID}"\\n    }\\n  }\\n}\\n'
@@ -382,7 +494,8 @@ printf '{\\n  "response": {\\n    "newConversation": {\\n      "prompt": "x",\\n
     assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ["from", "model", "project", "prompt", "register_as", "title"]);
     assert.ok(!("profile" in tool.inputSchema.properties), "profile is not supported yet");
     assert.deepEqual(tool.inputSchema.required, ["prompt"]);
-    assert.deepEqual(tool.inputSchema.properties.model.enum, ["flash_lite", "flash", "pro"]);
+    assert.equal(tool.inputSchema.properties.model.type, "string");
+    assert.equal(tool.inputSchema.properties.model.enum, undefined);
     assert.match(tool.description, /came from an agent, not Sarah/);
 
     const res = await client.callTool({
@@ -392,7 +505,8 @@ printf '{\\n  "response": {\\n    "newConversation": {\\n      "prompt": "x",\\n
     assert.ok(!res.isError, res.content[0].text);
     const text = res.content[0].text;
     assert.match(text, new RegExp(`Started Antigravity conversation ${CONVERSATION_ID} titled 'deaddrop-test: ignore'`));
-    assert.match(text, /Model: agentapi default \(flash\)/);
+    assert.match(text, /Model: agentapi default \(flash\) \(Antigravity didn't report which model it used\)/);
+    assert.match(text, /Internal plan model: MODEL_PLACEHOLDER_M526/);
     assert.match(text, /Project: e2e-sidecar-proj, from the Dead Drop sidecar's session file\./);
     assert.match(text, /Registered as Dead Drop recipient 'e2e-gemini'/);
     assert.ok(!text.includes(SENTINEL_TOKEN));
@@ -405,6 +519,25 @@ printf '{\\n  "response": {\\n    "newConversation": {\\n      "prompt": "x",\\n
       buildPromptWithPreamble({ prompt: "Second opinion on #25", from: "rook" })
     ]);
     assert.equal(fs.readFileSync(envFile, "utf8"), "e2e-sidecar-proj");
+
+    // When Antigravity reports a different model than requested, say so plainly
+    fs.writeFileSync(metaFixtureFile, metadataStdout({ modelName: "flash", planModel: "MODEL_PLACEHOLDER_M1" }));
+    const fallbackRes = await client.callTool({
+      name: "start_antigravity_session",
+      arguments: { prompt: "Check fallback", model: "gemini-4-hydrogen-medium" }
+    });
+    assert.ok(!fallbackRes.isError, fallbackRes.content[0].text);
+    assert.match(
+      fallbackRes.content[0].text,
+      /Model: flash \(requested gemini-4-hydrogen-medium, but Antigravity reported 'flash'\)/
+    );
+
+    const blockedRes = await client.callTool({
+      name: "start_antigravity_session",
+      arguments: { prompt: "p", model: "claude-sonnet-5-5" }
+    });
+    assert.equal(blockedRes.isError, true);
+    assert.match(blockedRes.content[0].text, /blocked by agents\.antigravity\.blocked_models/);
 
     const badRes = await client.callTool({
       name: "start_antigravity_session",

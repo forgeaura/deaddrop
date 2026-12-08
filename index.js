@@ -11,7 +11,7 @@ import {
 } from "./lib/messages.js";
 import { startSettingsServer } from "./lib/settings-server.js";
 import { startClaudeSession } from "./lib/claude-cli.js";
-import { startAntigravitySession, VALID_ANTIGRAVITY_MODELS } from "./lib/antigravity.js";
+import { startAntigravitySession } from "./lib/antigravity.js";
 
 let defaultAgent = process.env.DEADDROP_AGENT || "unknown";
 const args = process.argv.slice(2);
@@ -232,7 +232,7 @@ server.tool(
   {
     prompt: z.string().describe("Initial instructions for the new conversation"),
     title: z.string().optional().describe("Conversation title shown in Antigravity (must not start with '-')"),
-    model: z.enum(VALID_ANTIGRAVITY_MODELS).optional().describe("Antigravity model tier. Omit for agentapi's default (flash)"),
+    model: z.string().optional().describe("Antigravity model tier ('flash_lite', 'flash', 'pro') or exact model ID (e.g. 'gemini-4-hydrogen-medium', matching ^[a-z0-9][a-z0-9._-]{0,99}$). Omit for agentapi's default (flash). Models matching agents.antigravity.blocked_models (default: *sonnet*, claude-*) are refused."),
     project: z.string().optional().describe("Antigravity project: an exact project name (e.g. 'intervent') or an absolute folder of one. Defaults to agents.antigravity.project_id in .config.json, then the Dead Drop sidecar's project. The result says which project was used"),
     register_as: z.string().optional().describe("Register the conversation as a Dead Drop recipient under this name (lowercase letters, digits, '-'), so mail to it wakes the conversation. Refused if the name is already an agent or already sends or receives mail"),
     from: z.string().optional().describe("Sender name. Defaults to the caller agent's identity if omitted.")
@@ -251,9 +251,20 @@ server.tool(
       });
 
       const projectLabel = res.projectName ? `'${res.projectName}' (${res.projectId})` : res.projectId;
+      const requestedLabel = res.model || "agentapi default (flash)";
       let text = `Started Antigravity conversation ${res.conversationId}`;
       if (res.title) text += ` titled '${res.title}'`;
-      text += `.\nModel: ${res.model || "agentapi default (flash)"}`;
+      if (res.actualModel) {
+        const differs = res.model ? res.actualModel !== res.model : res.actualModel !== "flash";
+        text += differs
+          ? `.\nModel: ${res.actualModel} (requested ${requestedLabel}, but Antigravity reported '${res.actualModel}')`
+          : `.\nModel: ${res.actualModel}`;
+      } else {
+        text += `.\nModel: ${requestedLabel} (Antigravity didn't report which model it used)`;
+      }
+      if (res.internalPlanModel) {
+        text += `\nInternal plan model: ${res.internalPlanModel}`;
+      }
       text += `\nProject: ${projectLabel}, from ${PROJECT_SOURCE_LABELS[res.projectSource] || res.projectSource}.`;
       if (res.registeredAs) {
         text += `\nRegistered as Dead Drop recipient '${res.registeredAs}': mail to it now wakes this conversation.`;
