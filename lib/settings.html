@@ -594,6 +594,7 @@
       for (const [key, agent] of Object.entries(agentsMap)) {
         const isUnsupported = agent.wake_method === 'unsupported';
         const isAgentapi = agent.wake_method === 'agentapi';
+        const isCliResume = agent.wake_method === 'cli_resume';
         const wakeOnMail = Boolean(agent.wake_on_mail) && !isUnsupported;
         const wakeMethod = agent.wake_method || 'none';
 
@@ -632,6 +633,14 @@
                 <label for="conv-${escapeHtml(key)}">Conversation ID</label>
                 <input type="text" id="conv-${escapeHtml(key)}" value="${escapeHtml(agent.conversation_id || '')}" placeholder="e.g. conv-1234-uuid" autocomplete="off" spellcheck="false" />
                 <div class="field-help">Target Antigravity conversation ID for wake-up pings. Empty ID skips wake-up.</div>
+              </div>
+            ` : ''}
+
+            ${isCliResume ? `
+              <div class="field-group">
+                <label for="session-${escapeHtml(key)}">Session ID</label>
+                <input type="text" id="session-${escapeHtml(key)}" value="${escapeHtml(agent.session_id || '')}" placeholder="e.g. 01e017b7-aec5-4623-8e89-973f6447bc53" autocomplete="off" spellcheck="false" />
+                <div class="field-help">Target Claude Code background session UUID for <code>claude --bg --resume</code> wake-ups. Desktop app sessions have no external wake route and are skipped.</div>
               </div>
             ` : ''}
 
@@ -726,9 +735,11 @@
         for (const [key, agent] of Object.entries(currentConfig.agents)) {
           const isUnsupported = agent.wake_method === 'unsupported';
           const isAgentapi = agent.wake_method === 'agentapi';
+          const isCliResume = agent.wake_method === 'cli_resume';
 
           const wakeCheckbox = document.getElementById(`wake-${key}`);
           const convInput = document.getElementById(`conv-${key}`);
+          const sessionInput = document.getElementById(`session-${key}`);
 
           updatedAgents[key] = {
             ...agent,
@@ -737,6 +748,9 @@
 
           if (isAgentapi && convInput) {
             updatedAgents[key].conversation_id = convInput.value.trim();
+          }
+          if (isCliResume && sessionInput) {
+            updatedAgents[key].session_id = sessionInput.value.trim();
           }
         }
 

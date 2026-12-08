@@ -973,6 +973,44 @@ exit 0
         assert.ok(noMethodErr.error.includes("Missing required 'wake_method'"));
         assert.equal(fs.existsSync(path.join(freshMailboxDir, ".config.json")), false, ".config.json must not be created on rejected POST");
         console.log("✓ POST /api/config rejects agent missing wake_method when no on-disk record exists (400)");
+
+        // 9k: POST /api/config validates session_id string and saves cli_resume
+        console.log("  Testing settings API accepts cli_resume and validates session_id...");
+        const badSessionRes = await fetch(`${freshUrl}api/config`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            agents: {
+              "bg-worker": {
+                wake_on_mail: true,
+                wake_method: "cli_resume",
+                session_id: 12345
+              }
+            }
+          })
+        });
+        assert.equal(badSessionRes.status, 400);
+        const badSessionErr = await badSessionRes.json();
+        assert.ok(badSessionErr.error.includes("session_id must be a string"));
+
+        const goodSessionRes = await fetch(`${freshUrl}api/config`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            agents: {
+              "bg-worker": {
+                wake_on_mail: true,
+                wake_method: "cli_resume",
+                session_id: "  uuid-cli-resume-999  "
+              }
+            }
+          })
+        });
+        assert.equal(goodSessionRes.status, 200);
+        const goodSessionData = await goodSessionRes.json();
+        assert.equal(goodSessionData.config.agents["bg-worker"].wake_method, "cli_resume");
+        assert.equal(goodSessionData.config.agents["bg-worker"].session_id, "uuid-cli-resume-999");
+        console.log("✓ POST /api/config accepts cli_resume and validates/trims session_id");
       } finally {
         await closeFreshServer();
       }

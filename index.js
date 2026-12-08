@@ -166,9 +166,10 @@ server.tool(
     effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional().describe("Reasoning effort level"),
     permission_mode: z.string().optional().describe("Permission mode (e.g. 'auto', 'default', 'acceptEdits', 'plan'). Defaults to config or 'auto'"),
     handoff: z.enum(["desktop", "background"]).optional().describe("Handoff mode: 'desktop' or 'background'. Defaults to config or 'desktop'"),
+    register_as: z.string().optional().describe("Register the session as a Dead Drop recipient under this name (lowercase letters, digits, '-'), so mail to it wakes the session via cli_resume. Requires handoff: 'background'. Refused if the name is already an agent or already sends or receives mail"),
     from: z.string().optional().describe("Sender name. Defaults to the caller agent's identity if omitted.")
   },
-  async ({ folder, prompt, name, model, effort, permission_mode, handoff, from }) => {
+  async ({ folder, prompt, name, model, effort, permission_mode, handoff, register_as, from }) => {
     try {
       const sender = from || defaultAgent;
       const res = await startClaudeSession({
@@ -179,6 +180,7 @@ server.tool(
         effort,
         permissionMode: permission_mode,
         handoff,
+        register_as,
         from: sender,
         deaddropDir
       });
@@ -207,6 +209,11 @@ server.tool(
           text += `\nNote: Session full UUID was not returned in time by 'claude agents --json --all'.`;
         }
         text += `\nRun 'claude agents --json --all' to inspect its status.`;
+      }
+      if (res.register_as) {
+        text += `\nRegistered as Dead Drop recipient '${res.register_as}' (wake_method: cli_resume, session_id: ${res.sessionId}).`;
+      } else if (res.registerError) {
+        text += `\nWarning: failed to register recipient: ${res.registerError}`;
       }
 
       return {

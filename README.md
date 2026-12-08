@@ -43,6 +43,7 @@ In desktop mode this tool starts the session, waits for its short bootstrap turn
 - `effort` *(string, optional)*: reasoning effort level (`"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`).
 - `permission_mode` *(string, optional)*: permission mode (default: `"auto"` from config). Must be in `agents.claude.allowed_permission_modes`.
 - `handoff` *(string, optional, `"desktop"` | `"background"`)*: handoff mode (default: `"desktop"` from config).
+- `register_as` *(string, optional)*: register the session as a Dead Drop recipient under this name (`wake_method: "cli_resume"`, `session_id`). Requires `handoff: "background"` (desktop sessions have no external wake route). Reserves the name before launch and refuses names already in `.config.json`, reserved (`all`, `sarah`, `unknown`), or present in mailbox history.
 - `from` *(string, optional)*: sender identity. Defaults to caller agent identity.
 
 Returns desktop session ID (`local_<sessionId>`) and instructions for delegating the task via the desktop app's `send_message` tool, or background session details if `handoff: "background"`.
@@ -143,8 +144,11 @@ Each key under `agents` is a recipient name (matched case-insensitively against 
 
 - **`wake_on_mail`** *(boolean)*: whether Dead Drop should try to wake this agent when mail arrives for it. Defaults to `false` — an agent that is missing from `agents` entirely, or has `wake_on_mail` unset or `false`, is never woken. Wake-up is opt-in only. Either way, the message file is always written; when wake-up is skipped, Dead Drop just logs why to stderr.
 - **`wake_method`**: how to wake this agent, dispatched by string so adding a new agent's wake method later doesn't require a schema change:
-  - `"agentapi"` — the only method that's actually wired up today. Pings the agent via Antigravity's `agentapi` CLI, using that agent's `conversation_id`.
-  - `"unsupported"` — this agent cannot be woken from outside at all. This is Claude Code's value today: Claude Code channels only work in the terminal research-preview mode, not the desktop app, so Dead Drop reports `wake_method: "unsupported"` honestly (for humans and for a future settings UI) instead of silently no-op'ing.
+  - `"agentapi"` — pings the agent via Antigravity's `agentapi` CLI, using that agent's `conversation_id`.
+  - `"cli_resume"` — wakes an existing **background** Claude Code session via `claude --bg --resume <session_id> --model haiku "<wakeText>"` (or the agent's configured `model`, with `*sonnet*` blocked). If the session is currently `idle` in `claude agents --json --all`, Dead Drop re-checks that it is still `idle` right before running `claude stop <id>` and then resumes it; if it is busy, wake-up is skipped and the mail stays unread. **Limitation:** Claude Desktop app (`kind: "interactive"`) sessions have no external wake route (`claude --bg --resume` starts a separate copy, and `claude://` deep links do not deliver messages), so `cli_resume` detects `kind: "interactive"` entries and refuses to wake them.
+  - `"hermes"` — wakes a Hermes session via `hermes --resume <session_id>`.
+  - `"unsupported"` — this agent cannot be woken from outside (used for the default `claude` desktop-app entry).
+- **`session_id`** *(required when `wake_method` is `"cli_resume"` or `"hermes"`)*: the UUID of the target background session.
 - **`conversation_id`** *(required when `wake_method` is `"agentapi"`)*: the ID of the one dedicated conversation this agent should be woken in. Dead Drop never guesses the most recently used conversation, and never creates a new one. If it's missing or empty, Dead Drop still writes the message file — it just logs a warning to stderr and skips the wake-up.
 - **`project_id`** *(optional, only meaningful with `wake_method: "agentapi"`)*: the Antigravity project ID passed to `agentapi` as `ANTIGRAVITY_PROJECT_ID`. On an agent written by `register_as` it is the project its conversation was started in, and wakes use it. On `agents.antigravity` it is also the default project for `start_antigravity_session`. See [Antigravity project id](#antigravity-project-id).
 - **`agentapi_path`** *(optional, only meaningful with `wake_method: "agentapi"`)*: absolute path to the `agentapi` CLI executable, if it isn't on your `PATH`. Can also be set via the `DEADDROP_AGENTAPI_PATH` environment variable, which takes priority over this field. If neither is set, Dead Drop checks the common install location under your home directory, then falls back to assuming `agentapi` is on `PATH`.
@@ -169,7 +173,7 @@ This starts a lightweight, on-demand local HTTP server that:
 - **Agent Wake Configuration**:
   - Dynamically lists all agents configured under `agents`.
   - Lets you toggle `wake_on_mail` per agent.
-  - Lets you edit `conversation_id` for agents using `wake_method: "agentapi"` (such as Antigravity).
+  - Lets you edit `conversation_id` for agents using `wake_method: "agentapi"` (such as Antigravity) and `session_id` for agents using `wake_method: "cli_resume"`.
   - Displays agents with `wake_method: "unsupported"` (such as Claude Code) with a disabled toggle and a clear explanation of why external wake-ups are unsupported.
   - Atomically saves configuration edits back to `<mailbox>/.config.json` while preserving unmanaged properties.
 - **Recent Messages**: provides a read-only list of recent mailbox messages (date, sender, recipient, subject, read/unread status). Message bodies are not rendered.
