@@ -352,4 +352,9 @@ Run the server with `--agent=<name>` (or set `DEADDROP_AGENT=<name>`), pointed a
 
 ## License
 
-[AGPL-3.0](LICENSE) — if you modify Dead Drop and run it as a network service, you must make your modified source available to users of that service.
+Copyright (C) 2026 Sarah Smith (forgeaura)
+
+Dead Drop is free and open source software under the [GNU AGPL-3.0-or-later](LICENSE).
+- If you share Dead Drop or a modified version, it must stay under the same license, with its source.
+- If you run a modified version as a network service, you must offer its source to the service's users.
+- Keep the copyright and attribution notices, including [NOTICE](NOTICE), crediting Sarah Smith (forgeaura) as the original author.

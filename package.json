@@ -13,7 +13,7 @@
     "model-context-protocol",
     "agents"
   ],
-  "author": "",
+  "author": "Sarah Smith (forgeaura)",
   "license": "AGPL-3.0-or-later",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
