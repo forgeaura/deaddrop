@@ -61,14 +61,14 @@ The result names the conversation ID, the model, the project actually used and w
 `--profile` is not supported yet. It isn't yet known what an Antigravity profile can set (for example which model it uses), so a caller couldn't tell what they were starting. Issue #26 investigates profiles and adds the parameter once that's documented.
 
 ### 6. `start_hermes_session`
-Starts a new Hermes session in `folder` (`hermes -z <prompt> --in <folder>`) as a detached child process and returns immediately with `status: "started"`, `pid`, and `usageFile`. When the session exits, Dead Drop reads `session_id` from `--usage-file`, logs it to `.sessions.jsonl`, and (if `register_as` is set) registers the recipient in `.config.json` with `wake_method: "hermes"` so mail wakes it via `hermes --resume <session_id> -z "<nudge>"`. **No security work goes to Hermes.**
+Starts a new Hermes session in `folder` (`hermes -z <prompt> --in <folder> -m <model> --provider <provider> --reasoning <reasoning> -t <toolsets> --usage-file <path>`) as a detached child process and returns immediately with `status: "started"`, `pid`, and `usageFile`. Defaults to `anthropic/claude-haiku-5.5` via `nous` at `medium` reasoning effort with `-t deaddrop` (no terminal, file-write, or web tools). When the session exits, Dead Drop reads `session_id` from `--usage-file`, logs it to `.sessions.jsonl`, and (if `register_as` is set) registers the recipient in `.config.json` with `wake_method: "hermes"` so mail wakes it via `hermes --resume <session_id> -z "<nudge>"` with the same model, provider, reasoning, and toolset restrictions. **No security work goes to Hermes.**
 - `folder` *(string, required)*: absolute path to an existing directory.
 - `prompt` *(string, required)*: initial instructions (prefixed with the "came from an agent, not Sarah" notice).
-- `model` *(string, optional)*: Hermes model ID (`^[a-z0-9][a-z0-9._/:-]{0,99}$`). Omit to let Hermes use its own default. Models matching `agents.hermes.blocked_models` (default `["*sonnet*"]`) are rejected.
+- `model` *(string, optional)*: Hermes model ID (`^[a-z0-9][a-z0-9._/:-]{0,99}$`). Defaults to `agents.hermes.default_model` (`anthropic/claude-haiku-5.5`). Models matching `agents.hermes.blocked_models` (default `["*sonnet*"]`) are rejected.
 - `register_as` *(string, optional)*: Dead Drop recipient name to register once `session_id` is recorded.
 - `from` *(string, optional)*: sender identity. Defaults to caller agent identity.
 
-To let Hermes reply via Dead Drop, add `deaddrop` under `mcp_servers:` in `~/.hermes/config.yaml`:
+To let Hermes reply via Dead Drop without exposing session-launch tools, add `deaddrop` with `--mail-only` under `mcp_servers:` in `~/.hermes/config.yaml`:
 
 ```yaml
 mcp_servers:
@@ -77,6 +77,7 @@ mcp_servers:
     args:
       - /Users/sarahsmith/Repos/deaddrop/index.js
       - --agent=hermes
+      - --mail-only
     enabled: true
 ```
 

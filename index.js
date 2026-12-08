@@ -12,10 +12,11 @@ import {
 import { startSettingsServer } from "./lib/settings-server.js";
 import { startClaudeSession } from "./lib/claude-cli.js";
 import { startAntigravitySession } from "./lib/antigravity.js";
-import { startHermesSession } from "./lib/hermes-cli.js";
+import { startHermesSession, reconcilePendingHermesSessions } from "./lib/hermes-cli.js";
 
 let defaultAgent = process.env.DEADDROP_AGENT || "unknown";
 const args = process.argv.slice(2);
+const mailOnly = args.includes("--mail-only");
 for (let i = 0; i < args.length; i++) {
   if (args[i].startsWith("--agent=")) {
     defaultAgent = args[i].split("=")[1];
@@ -148,6 +149,8 @@ server.tool(
   }
 );
 
+// Session-launch tools are omitted in --mail-only mode (used for unattended Hermes).
+if (!mailOnly) {
 // Tool: start_session
 server.tool(
   "start_session",
@@ -301,7 +304,7 @@ server.tool(
   {
     folder: z.string().describe("Absolute path to an existing directory for the session"),
     prompt: z.string().describe("Initial instructions for the new Hermes session"),
-    model: z.string().optional().describe("Optional Hermes model ID (lowercase letters, digits, '.', '_', '/', ':', '-'). Omit to use Hermes's configured default. Models matching agents.hermes.blocked_models (default ['*sonnet*']) are rejected."),
+    model: z.string().optional().describe("Optional Hermes model ID (lowercase letters, digits, '.', '_', '/', ':', '-'). Defaults to agents.hermes.default_model (anthropic/claude-haiku-5.5). Models matching agents.hermes.blocked_models (default ['*sonnet*']) are rejected."),
     register_as: z.string().optional().describe("Register the session as a Dead Drop recipient under this name (lowercase letters, digits, '-'), so mail to it wakes the session. Refused if the name is already an agent or already sends or receives mail"),
     from: z.string().optional().describe("Sender name. Defaults to the caller agent's identity if omitted.")
   },
@@ -318,7 +321,7 @@ server.tool(
       });
 
       let text = `Started Hermes session (status: ${res.status}, PID: ${res.pid ?? "unknown"}) in '${res.folder}'.\n`;
-      text += `Model: ${res.model || "hermes default"}\n`;
+      text += `Model: ${res.model} (provider: ${res.provider}, reasoning: ${res.reasoning}, toolsets: ${res.toolsets.join(",")})\n`;
       text += `Usage file: ${res.usageFile}`;
       if (res.register_as) {
         text += `\nWill register as Dead Drop recipient '${res.register_as}' once the session exits with a session_id.`;
@@ -335,6 +338,7 @@ server.tool(
     }
   }
 );
+}
 
 async function main() {
   if (args.includes("settings") || args[0] === "settings") {
@@ -356,6 +360,8 @@ async function main() {
     await startSettingsServer({ port, deaddropDir: resolvedDir, isCli: true });
     return;
   }
+
+  reconcilePendingHermesSessions({ deaddropDir });
 
   const transport = new StdioServerTransport();
   await server.connect(transport);

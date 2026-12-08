@@ -4,14 +4,22 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ensureDirectory, sendMessage } from "../lib/messages.js";
-import { DEFAULT_CONFIG, loadConfig, saveConfig } from "../lib/settings-server.js";
+import { DEFAULT_CONFIG, CONFIG_FILE_ONLY_FIELDS, loadConfig, saveConfig } from "../lib/settings-server.js";
 import {
+  DEFAULT_HERMES_MODEL,
+  DEFAULT_HERMES_PROVIDER,
+  DEFAULT_HERMES_REASONING,
+  DEFAULT_HERMES_TOOLSETS,
   resolveHermesExecutable,
   validateHermesModel,
+  validateHermesProvider,
+  validateHermesReasoning,
+  validateHermesToolsets,
   validateHermesFolder,
   buildHermesStartArgs,
   buildHermesResumeArgs,
   startHermesSession,
+  reconcilePendingHermesSessions,
   wakeViaHermes,
   isHermesWakeActive
 } from "../lib/hermes-cli.js";
@@ -93,11 +101,19 @@ export async function runHermesCliTests(testDir) {
     );
   }
 
-  // 2. Model validation and blocked_models policy (no allowlist, one gate)
-  console.log("  Testing validateHermesModel and blocked_models...");
+  // 2. Model, provider, reasoning, toolsets validation and blocked_models policy
+  console.log("  Testing validateHermesModel, defaults, and blocked_models...");
   {
-    assert.equal(validateHermesModel(undefined), null);
-    assert.equal(validateHermesModel(null), null);
+    assert.equal(DEFAULT_CONFIG.agents.hermes.default_model, "anthropic/claude-haiku-5.5");
+    assert.equal(DEFAULT_CONFIG.agents.hermes.default_provider, "nous");
+    assert.equal(DEFAULT_CONFIG.agents.hermes.default_reasoning, "medium");
+    assert.deepEqual(DEFAULT_CONFIG.agents.hermes.toolsets, ["deaddrop"]);
+    for (const field of ["default_model", "default_provider", "default_reasoning", "toolsets", "blocked_models"]) {
+      assert.ok(CONFIG_FILE_ONLY_FIELDS.includes(field), `CONFIG_FILE_ONLY_FIELDS must include ${field}`);
+    }
+
+    assert.equal(validateHermesModel(undefined), DEFAULT_HERMES_MODEL);
+    assert.equal(validateHermesModel(null), DEFAULT_HERMES_MODEL);
     assert.equal(validateHermesModel("z-ai/glm-5.2"), "z-ai/glm-5.2");
     assert.equal(validateHermesModel("qwen3:32b"), "qwen3:32b");
 
@@ -117,6 +133,14 @@ export async function runHermesCliTests(testDir) {
       /blocked by agents\.hermes\.blocked_models/
     );
 
+    // Malformed blocked_models fails closed even when model is omitted
+    for (const malformed of ["*sonnet*", null, {}, [""], [123]]) {
+      assert.throws(
+        () => validateHermesModel(undefined, { config: { agents: { hermes: { blocked_models: malformed } } } }),
+        /agents\.hermes\.blocked_models must be an array of non-empty strings/
+      );
+    }
+
     // One gate only: if blocked_models is explicitly [], no extra code guard blocks it
     assert.equal(
       validateHermesModel("anthropic/claude-sonnet-4.6", {
@@ -124,33 +148,64 @@ export async function runHermesCliTests(testDir) {
       }),
       "anthropic/claude-sonnet-4.6"
     );
+
+    // Provider, reasoning, and toolsets defaults & guardrails
+    assert.equal(validateHermesProvider(undefined), DEFAULT_HERMES_PROVIDER);
+    assert.equal(validateHermesReasoning(undefined), DEFAULT_HERMES_REASONING);
+    assert.deepEqual(validateHermesToolsets(undefined), DEFAULT_HERMES_TOOLSETS);
+    assert.throws(() => validateHermesProvider("-bad"), /Invalid Hermes provider/);
+    assert.throws(() => validateHermesReasoning("-bad"), /Invalid Hermes reasoning/);
+    assert.throws(() => validateHermesToolsets(["all"]), /not allowed/);
+    assert.throws(() => validateHermesToolsets(["ALL"]), /not allowed/);
+    assert.throws(() => validateHermesToolsets(["*"]), /not allowed/);
+    assert.throws(() => validateHermesToolsets(["-t"]), /must not start with '-'/);
+    assert.throws(() => validateHermesToolsets(["deaddrop,all"]), /single toolset name/);
+    assert.throws(() => validateHermesToolsets([]), /non-empty array/);
+    assert.throws(() => validateHermesToolsets("deaddrop"), /non-empty array/);
   }
 
   // 3. Argv builders & forbidden flags
   console.log("  Testing buildHermesStartArgs, buildHermesResumeArgs, and folder validation...");
   {
-    const argsNoModel = buildHermesStartArgs({
+    const argsWithDefaults = buildHermesStartArgs({
       fullPrompt: "hello",
       folder: hermesTestDir,
-      model: null,
+      model: DEFAULT_HERMES_MODEL,
+      provider: DEFAULT_HERMES_PROVIDER,
+      reasoning: DEFAULT_HERMES_REASONING,
+      toolsets: DEFAULT_HERMES_TOOLSETS,
       usageFile: "/tmp/u.json"
     });
-    assert.deepEqual(argsNoModel, ["-z", "hello", "--in", hermesTestDir, "--usage-file", "/tmp/u.json"]);
+    assert.deepEqual(argsWithDefaults, [
+      "-z", "hello",
+      "--in", hermesTestDir,
+      "-m", "anthropic/claude-haiku-5.5",
+      "--provider", "nous",
+      "--reasoning", "medium",
+      "-t", "deaddrop",
+      "--usage-file", "/tmp/u.json"
+    ]);
     for (const flag of FORBIDDEN_FLAGS) {
-      assert.ok(!argsNoModel.includes(flag), `Must never pass ${flag}`);
+      assert.ok(!argsWithDefaults.includes(flag), `Must never pass ${flag}`);
     }
 
-    const argsWithModel = buildHermesStartArgs({
-      fullPrompt: "hello",
-      folder: hermesTestDir,
-      model: "z-ai/glm-5.2",
-      usageFile: "/tmp/u.json"
-    });
-    assert.deepEqual(argsWithModel, ["-z", "hello", "--in", hermesTestDir, "-m", "z-ai/glm-5.2", "--usage-file", "/tmp/u.json"]);
-
     assert.deepEqual(
-      buildHermesResumeArgs({ sessionId: "20261208_120000_abc123", nudge: "hi" }),
-      ["--resume", "20261208_120000_abc123", "-z", "hi"]
+      buildHermesResumeArgs({
+        sessionId: "20261208_120000_abc123",
+        nudge: "hi",
+        model: "anthropic/claude-haiku-5.5",
+        provider: "nous",
+        reasoning: "medium",
+        toolsets: ["deaddrop"]
+      }),
+      [
+        "--resume", "20261208_120000_abc123",
+        "-z", "hi",
+        "-m", "anthropic/claude-haiku-5.5",
+        "--provider", "nous",
+        "--reasoning", "medium",
+        "-t", "deaddrop"
+      ]
     );
     assert.throws(() => buildHermesResumeArgs({ sessionId: "-bad", nudge: "hi" }), /Invalid sessionId/);
 
@@ -199,7 +254,10 @@ export async function runHermesCliTests(testDir) {
     const captured = JSON.parse(fs.readFileSync(argvCapture, "utf8"));
     assert.equal(captured[0], "-z");
     assert.ok(captured[1].includes("came from another agent, not directly from Sarah"), "prompt must include preamble");
-    assert.ok(!captured.includes("-m"), "model omitted -> -m must not be passed");
+    assert.ok(captured.includes("-m") && captured[captured.indexOf("-m") + 1] === "anthropic/claude-haiku-5.5");
+    assert.ok(captured.includes("--provider") && captured[captured.indexOf("--provider") + 1] === "nous");
+    assert.ok(captured.includes("--reasoning") && captured[captured.indexOf("--reasoning") + 1] === "medium");
+    assert.ok(captured.includes("-t") && captured[captured.indexOf("-t") + 1] === "deaddrop");
     for (const flag of FORBIDDEN_FLAGS) {
       assert.ok(!captured.includes(flag), `Must never pass ${flag}`);
     }
@@ -210,9 +268,13 @@ export async function runHermesCliTests(testDir) {
     assert.equal(cfg.agents["hermes-alpha"].session_id, "hermes_sess_001");
 
     const sessionsLines = fs.readFileSync(path.join(startDir, ".sessions.jsonl"), "utf8").trim().split("\n");
-    assert.equal(sessionsLines.length, 1);
-    const logEntry = JSON.parse(sessionsLines[0]);
+    assert.equal(sessionsLines.length, 2, "pending entry at start + completed entry on exit");
+    const pendingEntry = JSON.parse(sessionsLines[0]);
+    assert.equal(pendingEntry.status, "pending");
+    assert.equal(pendingEntry.usage_file, res.usageFile);
+    const logEntry = JSON.parse(sessionsLines[1]);
     assert.equal(logEntry.launcher, "hermes");
+    assert.equal(logEntry.status, "completed");
     assert.equal(logEntry.session_id, "hermes_sess_001");
     assert.equal(logEntry.register_as, "hermes-alpha");
     assert.equal(fs.existsSync(res.usageFile), false, "temp usageFile should be cleaned up");
@@ -250,9 +312,54 @@ export async function runHermesCliTests(testDir) {
     assert.equal(exitResult.registeredAs, null);
     assert.equal(fs.existsSync(path.join(failDir, ".config.json")), false, "failed run must not register");
 
-    const logEntry = JSON.parse(fs.readFileSync(path.join(failDir, ".sessions.jsonl"), "utf8").trim());
+    const logLines = fs.readFileSync(path.join(failDir, ".sessions.jsonl"), "utf8").trim().split("\n");
+    assert.equal(logLines.length, 2);
+    const logEntry = JSON.parse(logLines[1]);
     assert.equal(logEntry.session_id, null);
     assert.equal(logEntry.failed, true);
+  }
+
+  // 5b. Reconcile pending Hermes session after simulated server restart
+  console.log("  Testing reconcilePendingHermesSessions...");
+  {
+    const recDir = path.join(hermesTestDir, "reconcile-test");
+    ensureDirectory(recDir);
+    const deadUsage = path.join(recDir, "dead-usage.json");
+    const liveUsage = path.join(recDir, "live-usage.json");
+    fs.writeFileSync(deadUsage, JSON.stringify({ session_id: "reconciled_sess_777" }));
+    fs.writeFileSync(liveUsage, JSON.stringify({ session_id: "live_sess_888" }));
+    fs.writeFileSync(
+      path.join(recDir, ".sessions.jsonl"),
+      [
+        JSON.stringify({
+          launcher: "hermes",
+          status: "pending",
+          pid: 999999,
+          usage_file: deadUsage,
+          register_as: "hermes-reconciled",
+          from: "claude",
+          folder: recDir
+        }),
+        JSON.stringify({
+          launcher: "hermes",
+          status: "pending",
+          pid: process.pid,
+          usage_file: liveUsage,
+          register_as: "hermes-still-live",
+          from: "claude",
+          folder: recDir
+        })
+      ].join("\n") + "\n"
+    );
+
+    const count = reconcilePendingHermesSessions({ deaddropDir: recDir });
+    assert.equal(count, 1, "only dead PID pending entry should be reconciled");
+    assert.equal(reconcilePendingHermesSessions({ deaddropDir: recDir }), 0, "reconcile must be idempotent");
+    assert.equal(fs.existsSync(deadUsage), false, "reconciled usage file should be cleaned up");
+    assert.equal(fs.existsSync(liveUsage), true, "live PID usage file must remain");
+    const recCfg = loadConfig(recDir);
+    assert.equal(recCfg.agents["hermes-reconciled"].session_id, "reconciled_sess_777");
+    assert.equal(recCfg.agents["hermes-still-live"], undefined);
   }
 
   // 6. wakeViaHermes & concurrent wake guard via sendMessage
@@ -285,7 +392,7 @@ export async function runHermesCliTests(testDir) {
     });
     assert.equal(r1.wakeResult.woke, true);
     assert.equal(r1.wakeResult.sessionId, "hermes_bob_123");
-    assert.equal(isHermesWakeActive("hermes_bob_123"), true);
+    assert.equal(isHermesWakeActive("hermes_bob_123", { deaddropDir: wakeDir }), true);
 
     // Second mail while first --resume is still running must skip wake
     const r2 = await sendMessage({
@@ -299,7 +406,7 @@ export async function runHermesCliTests(testDir) {
     assert.match(r2.wakeResult.reason, /already in progress/);
 
     // Wait for first wake to finish, then a third wake should succeed
-    await waitForCondition(() => !isHermesWakeActive("hermes_bob_123"));
+    await waitForCondition(() => !isHermesWakeActive("hermes_bob_123", { deaddropDir: wakeDir }));
     const r3 = await sendMessage({
       to: "hermes-bob",
       from: "claude",
@@ -308,7 +415,7 @@ export async function runHermesCliTests(testDir) {
       deaddropDir: wakeDir
     });
     assert.equal(r3.wakeResult.woke, true);
-    await waitForCondition(() => !isHermesWakeActive("hermes_bob_123"));
+    await waitForCondition(() => !isHermesWakeActive("hermes_bob_123", { deaddropDir: wakeDir }));
 
     const wakeCalls = fs.readFileSync(wakeLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     assert.equal(wakeCalls.length, 2, "concurrent wake was skipped, 1st and 3rd ran");
@@ -317,6 +424,16 @@ export async function runHermesCliTests(testDir) {
     assert.equal(wakeCalls[0][2], "-z");
     assert.match(wakeCalls[0][3], /New Dead Drop mail from claude: .*\. Read it with read_messages\./);
     assert.ok(!wakeCalls[0][3].includes("Secret subject"), "nudge must not leak subject");
+    assert.ok(wakeCalls[0].includes("-m") && wakeCalls[0][wakeCalls[0].indexOf("-m") + 1] === "anthropic/claude-haiku-5.5");
+    assert.ok(wakeCalls[0].includes("--provider") && wakeCalls[0][wakeCalls[0].indexOf("--provider") + 1] === "nous");
+    assert.ok(wakeCalls[0].includes("--reasoning") && wakeCalls[0][wakeCalls[0].indexOf("--reasoning") + 1] === "medium");
+    assert.ok(wakeCalls[0].includes("-t") && wakeCalls[0][wakeCalls[0].indexOf("-t") + 1] === "deaddrop");
+
+    // Stale lock file from a dead PID must be cleaned up automatically
+    const staleLockPath = path.join(wakeDir, ".hermes-wake-hermes_bob_123.lock");
+    fs.writeFileSync(staleLockPath, JSON.stringify({ pid: 999999, sessionId: "hermes_bob_123" }));
+    assert.equal(isHermesWakeActive("hermes_bob_123", { deaddropDir: wakeDir }), false);
+    assert.equal(fs.existsSync(staleLockPath), false, "stale lock file must be removed");
 
     // Missing session_id skips wake
     const missingRes = await wakeViaHermes({
@@ -400,6 +517,26 @@ export async function runHermesCliTests(testDir) {
     });
     assert.equal(blockedRes.isError, true);
     assert.match(blockedRes.content[0].text, /blocked by agents\.hermes\.blocked_models/);
+
+    await client.close();
+  }
+
+  // 8. --mail-only mode omits all session-launch tools
+  console.log("  Testing --mail-only mode omits session-launch tools...");
+  {
+    const mailOnlyDir = path.join(hermesTestDir, "mail-only-mcp");
+    ensureDirectory(mailOnlyDir);
+    const transport = new StdioClientTransport({
+      command: "node",
+      args: [path.resolve("index.js"), "--agent=hermes", "--mail-only"],
+      env: { ...process.env, DEADDROP_DIR: mailOnlyDir }
+    });
+    const client = new Client({ name: "hermes-mail-only-client", version: "1.0.0" }, { capabilities: {} });
+    await client.connect(transport);
+
+    const toolsList = await client.listTools();
+    const toolNames = toolsList.tools.map((t) => t.name).sort();
+    assert.deepEqual(toolNames, ["mark_read", "read_messages", "send_message"]);
 
     await client.close();
   }
