@@ -26,6 +26,12 @@ import { runClaudeCliTests } from "./test-claude-cli.js";
 import { runAntigravityTests } from "./test-antigravity.js";
 
 async function runTests() {
+  // Isolate the test process from any ambient Antigravity session env vars so
+  // sidecar/session tests don't pick up the caller's live session.
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+  delete process.env.ANTIGRAVITY_PROJECT_ID;
+
   console.log("=== Starting Dead Drop Test Suite ===");
 
   const testDir = path.join(os.tmpdir(), `deaddrop-test-${Date.now()}`);
